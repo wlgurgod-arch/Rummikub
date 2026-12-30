@@ -1,0 +1,95 @@
+name: Android ARM64 toolchain smoke test
+on:
+  push:
+    branches: ['ci/android-arm64-smoke']
+    paths: ['.github/workflows/android-arm64-smoke.yml']
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check Linux and Android tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -srm
+          nproc
+          free -h
+          df -h "$RUNNER_TEMP"
+          java -version
+          ls -1 "$ANDROID_HOME/ndk" "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          if test -r /dev/kvm && test -w /dev/kvm; then echo "KVM device accessible"; else echo "KVM device not accessible"; fi
+      - name: Compile a JNI library, assemble a minimal APK and verify it
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/arm64.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          ndk="$ANDROID_HOME/ndk/27.3.13750724"
+          if [[ ! -d "$ndk" ]]; then ndk="$ANDROID_NDK_HOME"; fi
+          sdk="$ANDROID_HOME/platforms/android-35/android.jar"
+          if [[ ! -f "$sdk" ]]; then
+            sdk=$(find "$ANDROID_HOME/platforms" -path '*/android-[0-9][0-9]/android.jar' | sort -V | tail -1)
+          fi
+          bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d -name '35.*' | sort -V | tail -1)
+          if [[ -z "$bt" ]]; then bt=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1); fi
+          test -f "$sdk"
+          echo "Using $ndk, $sdk and $bt"
+          bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cc="$bin/aarch64-linux-android24-clang"
+          "$cc" --version
+          mkdir -p lib/arm64-v8a classes
+          cat > probe.c <<'C'
+          #include <jni.h>
+          JNIEXPORT jint JNICALL Java_org_example_buildsmoke_MainActivity_bits(JNIEnv *env, jclass cls) {
+              return (jint)(8 * sizeof(void *));
+          }
+          C
+          so=lib/arm64-v8a/libprobe.so
+          "$cc" -shared -fPIC -O2 -Wl,-z,max-page-size=16384 -Wl,--no-undefined probe.c -o "$so"
+          readelf -h "$so" | grep -E 'Class:|Machine:'
+          readelf -h "$so" | grep -q AArch64
+          readelf -lW "$so" | awk '$1=="LOAD"{print; n++; if ($NF!="0x4000") bad=1} END{exit (!n || bad)}'
+          cat > MainActivity.java <<'JAVA'
+          package org.example.buildsmoke;
+          public final class MainActivity extends android.app.Activity {
+              static { System.loadLibrary("probe"); }
+              private static native int bits();
+              @Override protected void onCreate(android.os.Bundle state) {
+                  super.onCreate(state);
+                  android.widget.TextView view = new android.widget.TextView(this);
+                  view.setText("JNI pointer width " + bits());
+                  setContentView(view);
+              }
+          }
+          JAVA
+          cat > AndroidManifest.xml <<'XML'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.buildsmoke" android:versionCode="1" android:versionName="1.0">
+            <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="35"/>
+            <application android:label="Build smoke test" android:extractNativeLibs="false">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XML
+          javac --release 8 -cp "$sdk" -d classes MainActivity.java
+          "$bt/d8" --min-api 24 --lib "$sdk" --output . classes/org/example/buildsmoke/MainActivity.class
+          "$bt/aapt2" link -I "$sdk" --manifest AndroidManifest.xml -o base.apk
+          zip -q -0 base.apk classes.dex "$so"
+          "$bt/zipalign" -P 16 -f 4 base.apk aligned.apk
+          export TEST_PASS=$(openssl rand -hex 18)
+          keytool -genkeypair -keystore temp.p12 -storetype PKCS12 -storepass:env TEST_PASS -keypass:env TEST_PASS -alias smoke -keyalg RSA -keysize 2048 -validity 1 -dname "CN=Disposable CI Test"
+          "$bt/apksigner" sign --ks temp.p12 --ks-pass env:TEST_PASS --ks-key-alias smoke --out smoke.apk aligned.apk
+          unset TEST_PASS
+          "$bt/apksigner" verify --verbose smoke.apk
+          "$bt/zipalign" -c -P 16 -v 4 smoke.apk
+          unzip -t smoke.apk
+          echo "ARM64 APK build and verification passed"
